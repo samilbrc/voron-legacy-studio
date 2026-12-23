@@ -1,0 +1,542 @@
+import * as THREE from 'three';
+import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
+import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
+
+const $ = (s) => document.querySelector(s);
+const $$ = (s) => document.querySelectorAll(s);
+
+// ---------- design: everything the user can choose ----------
+const STD = { w: 230, d: 230, h: 240 }; // the CAD model: 410 x 410 x 410 mm frame
+const LIMIT = { w: [150, 400], d: [150, 400], h: [150, 450] };
+const design = {
+  ...STD, base: '2020', head: 'ab', ext: 'm4', lcd: 'right', pcb: 'back', skirt: true, closed: false,
+  primary: '#1b1c1e', accent: '#c4161c',
+  scope: {}, // part key -> role, only where it differs from the model's own
+  own: {}, // part key -> colour of that part alone
+};
+try { Object.assign(design, JSON.parse(localStorage.getItem('voron-legacy-studio'))); } catch { /* unreadable: keep the defaults */ }
+const save = () => localStorage.setItem('voron-legacy-studio', JSON.stringify(design));
+const BLACK = '#141416';
+const skirtOn = () => design.skirt || design.pcb === 'down'; // it hides the electronics
+const lower = () => (design.base === '2040' ? 20 : 0);
+// official configurator: frame = build + 180 / 180 / 170
+const FRAME = { w: () => 180, d: () => 180, h: () => 170 + lower() };
+
+// mesh groups of each head; a head with an inlet takes a Bowden extruder. Points are where the tube enters or leaves.
+const HEADS = {
+  stock: { groups: ['stock'], inlet: [181.8, 463, 230] },
+  dd40: { groups: ['dd', 'dd40', 'revo'], inlet: [182, 430, 230] },
+  dd50: { groups: ['dd', 'dd50', 'revo'], inlet: [182, 430, 230] },
+  ab: { groups: ['ab', 'abcw'] },
+  sb: { groups: ['sb', 'revo', 'sbcw'] },
+};
+if (!HEADS[design.head]) design.head = 'ab'; // saved by a version that had more heads
+const EXTRUDERS = { m4: [-52.3, 357, 13.6], jp: [-67, 436, 208.2], nw: [-79.6, 356, 2] };
+const CLEAR = { m4: [-10, 0, -11], jp: [-14, 0, 0], nw: [-10, 0, -11], spool: [0, 0, -11] }; // moved out by the panels
+const PORT = [-57, 485, 150]; // where the tube goes through the hood
+
+// ---------- scene ----------
+const renderer = new THREE.WebGLRenderer({ canvas: $('#view'), antialias: true, powerPreference: 'high-performance' });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.toneMapping = THREE.NeutralToneMapping; // keeps picked colours close to what is shown on the swatch
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.shadowMap.autoUpdate = false;
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color('#c9ccd0');
+scene.environment = new THREE.PMREMGenerator(renderer).fromScene(new RoomEnvironment(), 0.02).texture;
+scene.environmentIntensity = 0.75;
+const camera = new THREE.PerspectiveCamera(32, 1, 20, 9000);
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.maxDistance = 5000;
+controls.minDistance = 80;
+
+const sun = new THREE.DirectionalLight('#fff', 1.5);
+sun.castShadow = true;
+sun.shadow.mapSize.set(4096, 4096);
+sun.shadow.bias = -0.0004;
+sun.shadow.normalBias = 0.6;
+sun.shadow.radius = 5;
+scene.add(sun, sun.target);
+const below = new THREE.DirectionalLight('#fff', 0); // for a look at the electronics from below
+below.position.set(-0.4, -1, 0.3);
+scene.add(below);
+const floor = new THREE.Mesh(new THREE.CircleGeometry(6000, 64), new THREE.ShadowMaterial({ opacity: 0.28 }));
+floor.rotation.x = -Math.PI / 2;
+floor.receiveShadow = true;
+scene.add(floor);
+
+const std = (color, metalness, roughness, extra) =>
+  new THREE.MeshStandardMaterial({ color, metalness, roughness, side: THREE.DoubleSide, ...extra });
+const M = {
+  primary: std('#fff', 0, 0.5, { vertexColors: true }),
+  accent: std('#fff', 0, 0.5, { vertexColors: true }),
+  black: std('#fff', 0, 0.55, { vertexColors: true }),
+  alu: std('#d3d6da', 1, 0.33),
+  chrome: std('#e6e8ea', 1, 0.09),
+  steel: std('#a4a7ab', 1, 0.3),
+  screw: std('#26272a', 0.85, 0.38),
+  brass: std('#d9a94a', 1, 0.24),
+  white: std('#eeeeea', 0, 0.4),
+  red: std('#b3202a', 0.7, 0.35),
+  blue: std('#4a62c8', 0, 0.4),
+  pcb: std('#1d6b45', 0, 0.45),
+  pei: std('#8a6a2c', 0.45, 0.5),
+  glass: std('#dfe9ec', 0, 0.03, { transparent: true, opacity: 0.09, depthWrite: false, side: THREE.FrontSide }),
+};
+
+let queued = false;
+function draw() {
+  if (queued) return;
+  queued = true;
+  requestAnimationFrame(() => { queued = false; below.intensity = camera.position.y < floor.position.y ? 3 : 0; renderer.render(scene, camera); });
+}
+controls.addEventListener('change', draw);
+
+// ---------- model ----------
+const groups = {}; // name -> THREE.Group
+const meshes = []; // { mesh, base: positions in the CAD, parts: [v0, triangles, rule, name?, role?] }
+const panels = []; // straight skirt panels, rebuilt from their honeycomb pitch
+const parts = []; // everything that can be coloured
+let rules;
+
+const group = (g) => (groups[g] ??= scene.add(new THREE.Group()).children.at(-1));
+function newMesh(g, geometry, material) {
+  const mesh = new THREE.Mesh(geometry, material);
+  mesh.castShadow = mesh.receiveShadow = true;
+  group(g).add(mesh);
+  return mesh;
+}
+
+async function load() {
+  const hdr = JSON.parse($('#hdr').textContent);
+  const gz = Uint8Array.from(atob($('#bin').textContent), (c) => c.charCodeAt(0));
+  const buf = await new Response(new Blob([gz]).stream().pipeThrough(new DecompressionStream('gzip'))).arrayBuffer();
+  const read = ({ o, nv, ni }) => {
+    const idx = new Int32Array(buf, o, ni).slice();
+    for (let i = 1; i < idx.length; i++) idx[i] += idx[i - 1];
+    const q = new Uint16Array(buf, o + ni * 4, nv * 3);
+    const pos = new Float32Array(nv * 3);
+    for (let i = 0; i < nv; i++) for (let k = 0; k < 3; k++) pos[i * 3 + k] = hdr.lo[k] + q[k * nv + i] * hdr.sc[k];
+    return { idx: new Uint32Array(idx.buffer), pos };
+  };
+  rules = hdr.rules;
+  for (const m of hdr.meshes) {
+    const { idx, pos } = read(m);
+    const g = new THREE.BufferGeometry();
+    g.setAttribute('position', new THREE.BufferAttribute(pos.slice(), 3));
+    g.setIndex(new THREE.BufferAttribute(idx, 1));
+    g.computeVertexNormals(); // CAD faces do not share vertices, so edges stay crisp
+    const mesh = newMesh(m.g, g, M[m.m]);
+    if (m.m === 'glass') mesh.castShadow = mesh.receiveShadow = false;
+    meshes.push({ mesh, base: pos, parts: m.p });
+    if (!M[m.m].vertexColors) continue;
+    g.setAttribute('color', new THREE.BufferAttribute(new Float32Array(m.nv * 3), 3));
+    let t = 0;
+    mesh.userData.parts = m.p.map(([v0, nt, r, name, role = m.m], i) => {
+      const p = { key: `${m.g}|${m.m}|${i}`, name, only: rules[r].only, role0: role, mesh, v0, v1: m.p[i + 1]?.[0] ?? m.nv, t0: t, t1: (t += nt) };
+      parts.push(p);
+      return p;
+    });
+  }
+  for (const p of hdr.panels) {
+    const seg = p.seg.map((s) => read(s).pos);
+    for (const [nx, ny, nz, end, name] of p.names) {
+      const mesh = newMesh('skirt', new THREE.BufferGeometry(), std('#fff', 0, 0.5));
+      const part = { key: `panel|${name}`, name, role0: 'primary', mesh, t0: 0 };
+      mesh.userData.parts = [part];
+      parts.push(part);
+      panels.push({ mesh, part, seg, n: [nx, ny, nz], end, body: p.body, length: p.length });
+    }
+  }
+}
+
+// ---------- size ----------
+const PITCH = 25; // honeycomb pitch of the skirt
+function between(knots, v) {
+  const i = knots.findIndex(([at]) => at > v);
+  if (i <= 0) return knots.at(i)[1]; // before the first or after the last one
+  const [[a, p], [b, q]] = [knots[i - 1], knots[i]];
+  return p + ((q - p) * (v - a)) / (b - a);
+}
+function applySize() {
+  const D = { x: design.d - STD.d, y: design.h - STD.h, z: design.w - STD.w };
+  const low = lower();
+  // each rule becomes position * scale + offset
+  const affine = rules.map((r) => {
+    if (r.only && r.only !== design.pcb) return [0, 0, 0, 0, 0, 0]; // folded into a point
+    const o = ['x', 'y', 'z'].map((k) => {
+      const q = r[k] ?? 0;
+      if (!Array.isArray(q)) return [1, q * D[k]];
+      if (Array.isArray(q[0])) return [0, q.map(([at, share]) => [at, share * D[k]])];
+      let [a, b, lo, hi] = [q[0] * D[k], q[1] * D[k], q[2], q[3]];
+      if (k === 'y' && r.b === 2) a -= low;
+      const s = (b - a) / (hi - lo);
+      return [1 + s, a - s * lo];
+    });
+    if (r.b === 1) o[1][1] -= low;
+    return o.flat();
+  });
+  for (const { mesh, base, parts: ps } of meshes) {
+    const a = mesh.geometry.attributes.position;
+    const out = a.array;
+    ps.forEach(([v0, , r], i) => {
+      const [sx, ox, sy, oy, sz, oz] = affine[r];
+      const end = (ps[i + 1]?.[0] ?? a.count) * 3;
+      if (Array.isArray(oz)) { // the back panel, its cut-out follows the electronics box
+        for (let j = v0 * 3; j < end; j++) {
+          const [s, o] = affine[r].slice((j % 3) * 2);
+          out[j] = Array.isArray(o) ? base[j] + between(o, base[j]) : base[j] * s + o;
+        }
+        return;
+      }
+      for (let j = v0 * 3; j < end; j += 3) {
+        out[j] = base[j] * sx + ox;
+        out[j + 1] = base[j + 1] * sy + oy;
+        out[j + 2] = base[j + 2] * sz + oz;
+      }
+    });
+    a.needsUpdate = true;
+    mesh.geometry.computeBoundingSphere();
+    mesh.geometry.computeBoundingBox();
+  }
+  for (const p of panels) buildPanel(p, D, low);
+
+  // the display follows the right post in the CAD; the pivot is mirrored for the left post
+  const half = D.z / 2;
+  const shift = { right: 0, center: 117.4 + half, left: 234.8 + D.z }[design.lcd];
+  groups.lcd.position.z = shift;
+  for (const g of [groups.lcdpivot, groups.lcdbolt]) {
+    const left = design.lcd === 'left';
+    g.scale.z = left ? -1 : 1;
+    g.position.z = left ? 460 : design.lcd === 'center' ? shift : 0;
+  }
+  groups.lcdbolt.visible = design.lcd !== 'center'; // nothing to bolt to without a post
+  groups.lcdfoot.visible = design.lcd === 'center';
+  groups.lcdfoot.position.set(D.x / 2, 0, shift - half);
+
+  // sheet below the doors, left and right of the display
+  const edge = [39 - half, 421 + half];
+  const [from, to] = { right: [38 - half, 181 - half], center: [163, 299], left: [279 + half, 422 + half] }[design.lcd];
+  strips.forEach(({ mesh }, i) => {
+    const [a, b] = i ? [edge[0], from] : [to, edge[1]];
+    mesh.scale.set(3, 83 + low, Math.max(0.001, b - a));
+    mesh.position.set(357 + D.x / 2, 35.5 - low / 2, (a + b) / 2);
+  });
+  groups.enc.visible = design.closed;
+  groups.open.visible = !design.closed;
+  for (const k in CLEAR) groups[k].position.set(...(design.closed ? CLEAR[k] : [0, 0, 0]));
+
+  groups.b40.visible = low > 0;
+  groups.skirt.visible = skirtOn();
+  $('#skirt').checked = skirtOn();
+  $('#skirt').disabled = design.pcb === 'down';
+  const head = HEADS[design.head];
+  for (const k of new Set(Object.values(HEADS).flatMap((h) => h.groups))) groups[k].visible = head.groups.includes(k);
+  for (const k in EXTRUDERS) groups[k].visible = !!head.inlet && k === design.ext;
+  $('#ext').disabled = !head.inlet;
+  tube.visible = !!head.inlet;
+  if (head.inlet) {
+    const a = new THREE.Vector3(...EXTRUDERS[design.ext]);
+    const b = new THREE.Vector3(...head.inlet).setY(head.inlet[1] + D.y);
+    a.add(new THREE.Vector3(-D.x / 2, D.y, design.ext === 'jp' ? 0 : -D.z / 2)); // same rules as the extruder itself
+    a.add(groups[design.ext].position);
+    const top = Math.max(a.y, b.y) + 0.55 * Math.hypot(a.x - b.x, a.z - b.z);
+    let path = new THREE.CubicBezierCurve3(a, a.clone().setY(top), b.clone().setY(top), b);
+    if (design.closed) { // through the back of the hood
+      const p = new THREE.Vector3(PORT[0] - D.x / 2, PORT[1] + D.y, PORT[2]);
+      const reach = Math.max(70, a.distanceTo(p) * 0.45);
+      path = new THREE.CurvePath();
+      path.add(new THREE.CubicBezierCurve3(a, a.clone().setY(a.y + reach), p.clone().setX(p.x - reach), p));
+      path.add(new THREE.CubicBezierCurve3(p, p.clone().setX(p.x + 110 + D.x / 3), b.clone().setY(Math.min(b.y + 70, 525 + D.y)), b));
+    }
+    tube.geometry.dispose();
+    tube.geometry = new THREE.TubeGeometry(path, 140, 2, 12);
+  }
+
+  const bottom = -20 - low - (skirtOn() ? 82.5 : 0.5);
+  const top = (design.closed ? 546 : 390) + D.y;
+  floor.position.set(150, bottom, 230);
+  box = { bottom, top, size: Math.hypot(410 + D.x, 410 + D.z, top - bottom) / Math.hypot(410, 410, 492.5) };
+  const s = box.size;
+  sun.target.position.set(150, (bottom + top) / 2, 210);
+  sun.position.copy(sun.target.position).add(new THREE.Vector3(550, 850, 550).multiplyScalar(s));
+  Object.assign(sun.shadow.camera, { left: -480 * s, right: 480 * s, top: 480 * s, bottom: -480 * s, near: 200 * s, far: 2600 * s });
+  sun.shadow.camera.updateProjectionMatrix();
+  renderer.shadowMap.needsUpdate = true;
+  if (selected && !shown(selected)) select(null);
+  else if (selected) outlinePart();
+  draw();
+}
+let box;
+const strips = []; // front sheets beside the display
+let tube; // Bowden tube from the extruder to the head
+
+function buildPanel(p, D, low) {
+  const front = p.n[0] !== 0;
+  const span = 410 + (front ? D.z : D.x); // length of this side of the frame
+  const face = 205 + (front ? D.x : D.z) / 2; // centre to outer face
+  const length = p.length + (front ? D.z : D.x) / 2;
+  const more = Math.max(-1, Math.round((length - p.length) / PITCH));
+  const scale = length / (p.length + more * PITCH); // what is left after whole pitches
+  const [A, B, C] = p.seg;
+  const chunks = [[A, 0], ...Array.from({ length: more + 1 }, (_, i) => [B, i * PITCH]), [C, more * PITCH]];
+  const out = new Float32Array(chunks.reduce((n, [c]) => n + c.length, 0));
+  const [nx, , nz] = p.n;
+  const [rx, rz] = [nz, -nx]; // to the right when you look at this side
+  let o = 0;
+  for (const [c, dt] of chunks) {
+    for (let i = 0; i < c.length; i += 9) {
+      for (const v of p.end < 0 ? [0, 3, 6] : [0, 6, 3]) { // the right end is mirrored, so turn its triangles
+        let t = c[i + v] + dt;
+        if (t > p.body) t = p.body + (t - p.body) * scale;
+        const along = p.end * (span / 2 - t);
+        const w = face + c[i + v + 2];
+        out[o++] = 150 + nx * w + rx * along;
+        out[o++] = -20 - low + c[i + v + 1];
+        out[o++] = 230 + nz * w + rz * along;
+      }
+    }
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.BufferAttribute(out, 3));
+  g.setIndex(new THREE.BufferAttribute(Uint32Array.from({ length: out.length / 3 }, (_, i) => i), 1));
+  g.computeVertexNormals();
+  p.mesh.geometry.dispose();
+  p.mesh.geometry = g;
+  p.part.t1 = out.length / 9;
+}
+
+function showSize() {
+  for (const k of ['w', 'd', 'h']) {
+    $(`#b${k}`).value = design[k];
+    $(`#f${k}`).value = design[k] + FRAME[k]();
+    for (const [id, add] of [[`#b${k}`, 0], [`#f${k}`, FRAME[k]()]]) [$(id).min, $(id).max] = LIMIT[k].map((x) => x + add);
+  }
+  $('#bed').textContent = `Tabla plakası ${design.w} × ${design.d} mm`;
+  $('#narrow').hidden = design.w >= STD.w || design.pcb === 'down';
+  $('#std').disabled = ['w', 'd', 'h'].every((k) => design[k] === STD[k]);
+}
+
+// ---------- camera ----------
+const VIEWS = { genel: [1170, 495, 805], on: [1600, 85, 0], arka: [-1280, 495, -785] };
+function view(name) {
+  const fit = Math.max(1, 1.05 / camera.aspect); // narrow windows need more distance
+  if (name === 'kafa') {
+    controls.target.set(185, 395 + design.h - STD.h, 230);
+    camera.position.copy(controls.target).add(new THREE.Vector3(435, 125, 170).multiplyScalar(fit));
+  } else {
+    const loop = tube.visible && !design.closed ? 1 : 0; // room for the Bowden tube above the frame
+    controls.target.set(150, (box.top + box.bottom) / 2 + 45 * loop, 230);
+    camera.position.copy(controls.target).add(new THREE.Vector3(...VIEWS[name]).multiplyScalar(fit * box.size * (1 + 0.1 * loop)));
+  }
+  controls.update();
+  draw();
+}
+function resized() { // keep the direction, follow the new size
+  const old = box;
+  applySize();
+  const k = box.size / old.size;
+  const offset = camera.position.clone().sub(controls.target).multiplyScalar(k);
+  controls.target.y += (box.top + box.bottom - old.top - old.bottom) / 2;
+  camera.position.copy(controls.target).add(offset);
+  controls.update();
+  showSize();
+  save();
+}
+function resize() {
+  const { clientWidth: w, clientHeight: h } = $('#stage');
+  renderer.setSize(w, h, false);
+  camera.aspect = w / h;
+  camera.updateProjectionMatrix();
+  draw();
+}
+
+// ---------- colour ----------
+const COLORS = [
+  ['Siyah', '#1b1c1e'], ['Antrasit', '#3c4045'], ['Gri', '#8b8f94'], ['Beyaz', '#f1f1ee'],
+  ['Kırmızı', '#c4161c'], ['Turuncu', '#ee6a12'], ['Sarı', '#f4c20d'], ['Yeşil', '#1f8f46'],
+  ['Turkuaz', '#11a3a8'], ['Mavi', '#1659c7'], ['Lacivert', '#16264f'], ['Mor', '#6a34a8'],
+  ['Pembe', '#e2609a'], ['Bej', '#d8c4a0'],
+];
+const roleOf = (p) => design.scope[p.key] ?? p.role0;
+const colorOf = (p) => design.own[p.key] ?? (roleOf(p) === 'black' ? BLACK : design[roleOf(p)]);
+const shown = (p) => p.mesh.parent.visible && (!p.only || p.only === design.pcb);
+const tmp = new THREE.Color();
+function paint(p) {
+  tmp.set(colorOf(p));
+  const a = p.mesh.geometry.attributes.color;
+  if (!a) { p.mesh.material.color.copy(tmp); return; } // a skirt panel has its own material
+  for (let i = p.v0; i < p.v1; i++) a.setXYZ(i, tmp.r, tmp.g, tmp.b);
+  a.needsUpdate = true;
+}
+function mark(id, hex) {
+  const el = $(`#${id}`);
+  el.querySelector('input[type=color]').value = hex;
+  let label = hex.toUpperCase();
+  for (const b of el.querySelectorAll('.sw button')) {
+    const on = b.dataset.c === hex;
+    b.setAttribute('aria-pressed', on);
+    if (on) label = b.title;
+  }
+  el.querySelector('output').textContent = label;
+}
+function showPaint() {
+  for (const r of ['primary', 'accent']) {
+    mark(r, design[r]);
+    const n = parts.filter((p) => shown(p) && roleOf(p) === r).length;
+    $(`[data-scope=${r}]`).textContent = mode === r ? 'Seçimi bitir' : `Kapsamı seç (${n} parça)`;
+  }
+  $('#resetscope').disabled = !Object.keys(design.scope).length;
+  $('#resetall').disabled = !Object.keys(design.own).length;
+  $('#banner').hidden = !mode;
+  document.body.classList.toggle('scoping', !!mode);
+  if (mode) {
+    $('#banner i').style.background = design[mode];
+    $('#banner span').textContent = `${mode === 'primary' ? 'Ana renk' : 'Vurgu rengi'} kapsamı: eklemek veya çıkarmak için parçalara tıkla`;
+  }
+  if (selected) {
+    mark('part', colorOf(selected));
+    $(`[name=role][value=${roleOf(selected)}]`).checked = true;
+    $('#reset').disabled = !(selected.key in design.own);
+  }
+}
+function repaint(list = parts) {
+  for (const p of list) paint(p);
+  showPaint();
+  save();
+  draw();
+}
+function setRole(p, role) {
+  if (role === p.role0) delete design.scope[p.key];
+  else design.scope[p.key] = role;
+  delete design.own[p.key];
+  repaint([p]);
+}
+function setOwn(hex) {
+  if (hex) design.own[selected.key] = hex;
+  else delete design.own[selected.key];
+  repaint([selected]);
+}
+
+let selected = null;
+let mode = null; // 'primary' | 'accent' while a scope is being picked
+const outline = new THREE.LineSegments(new THREE.BufferGeometry(), new THREE.LineBasicMaterial({ color: '#00a2ff', toneMapped: false }));
+outline.visible = false;
+outline.matrixAutoUpdate = false;
+scene.add(outline);
+function outlinePart() {
+  const src = selected.mesh.geometry;
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', src.attributes.position);
+  g.setIndex(new THREE.BufferAttribute(src.index.array.slice(selected.t0 * 3, selected.t1 * 3), 1));
+  outline.geometry.dispose();
+  outline.geometry = new THREE.EdgesGeometry(g, 25);
+  selected.mesh.updateWorldMatrix(true, false);
+  outline.matrix.copy(selected.mesh.matrixWorld);
+}
+function select(p) {
+  selected = p;
+  outline.visible = !!p;
+  $('#part').hidden = !p;
+  $('#hint').hidden = !!p;
+  if (p) {
+    outlinePart();
+    $('#pname').textContent = p.name;
+    tab('paint');
+    showPaint();
+  }
+  draw();
+}
+function setMode(m) {
+  mode = m;
+  select(null);
+  showPaint();
+}
+
+const ray = new THREE.Raycaster();
+let down = null;
+const canvas = renderer.domElement;
+canvas.addEventListener('pointerdown', (e) => { down = [e.clientX, e.clientY]; });
+canvas.addEventListener('pointerup', (e) => {
+  if (!down || e.button !== 0 || Math.hypot(e.clientX - down[0], e.clientY - down[1]) > 4) return; // a drag turns the model
+  const r = canvas.getBoundingClientRect();
+  ray.setFromCamera(new THREE.Vector2(((e.clientX - r.left) / r.width) * 2 - 1, 1 - ((e.clientY - r.top) / r.height) * 2), camera);
+  const hit = ray.intersectObjects(Object.values(groups).filter((g) => g.visible)).find((h) => h.object.material !== M.glass);
+  const p = hit?.object.userData.parts?.find((q) => hit.faceIndex >= q.t0 && hit.faceIndex < q.t1) ?? null;
+  if (!mode) select(p);
+  else if (p) setRole(p, roleOf(p) !== mode ? mode : p.role0 !== mode ? p.role0 : mode === 'accent' ? 'primary' : 'accent');
+});
+
+// ---------- controls ----------
+function tab(name) {
+  for (const t of $$('[role=tab]')) {
+    const on = t.id === `tab-${name}`;
+    t.setAttribute('aria-selected', on);
+    $(`#${t.getAttribute('aria-controls')}`).hidden = !on;
+  }
+}
+for (const t of $$('[role=tab]')) t.onclick = () => tab(t.getAttribute('aria-controls'));
+for (const k of ['w', 'd', 'h']) {
+  for (const [id, add] of [[`#b${k}`, () => 0], [`#f${k}`, FRAME[k]]]) {
+    $(id).onchange = (e) => {
+      const v = Math.round(e.target.valueAsNumber - add());
+      if (Number.isFinite(v)) design[k] = Math.min(LIMIT[k][1], Math.max(LIMIT[k][0], v));
+      resized();
+    };
+  }
+}
+$('#std').onclick = () => { Object.assign(design, STD); resized(); };
+for (const name of ['base', 'head', 'ext', 'lcd', 'pcb']) {
+  for (const r of $$(`[name=${name}]`)) {
+    r.checked = r.value === design[name];
+    r.onchange = () => { design[name] = r.value; resized(); showPaint(); };
+  }
+}
+for (const k of ['skirt', 'closed']) {
+  $(`#${k}`).checked = design[k];
+  $(`#${k}`).onchange = (e) => { design[k] = e.target.checked; resized(); showPaint(); };
+}
+
+const setters = { part: setOwn, ...Object.fromEntries(['primary', 'accent'].map((r) => [r, (hex) => { design[r] = hex; repaint(); }])) };
+for (const id of ['part', 'primary', 'accent']) {
+  for (const [name, hex] of COLORS) {
+    const b = document.createElement('button');
+    b.title = name; b.ariaLabel = name; b.dataset.c = hex; b.style.background = hex;
+    b.onclick = () => setters[id](hex);
+    $(`#${id} .sw`).append(b);
+  }
+  $(`#${id} input[type=color]`).oninput = (e) => setters[id](e.target.value);
+}
+for (const r of $$('[name=role]')) r.onchange = () => setRole(selected, r.value);
+for (const b of $$('[data-scope]')) b.onclick = () => setMode(mode === b.dataset.scope ? null : b.dataset.scope);
+$('#banner button').onclick = () => setMode(null);
+$('#reset').onclick = () => setOwn(null);
+$('#resetscope').onclick = () => { design.scope = {}; repaint(); };
+$('#resetall').onclick = () => { design.own = {}; repaint(); };
+$('#swap').onclick = () => { [design.primary, design.accent] = [design.accent, design.primary]; repaint(); };
+for (const b of $$('[data-view]')) b.onclick = () => view(b.dataset.view);
+
+// ---------- start ----------
+await load();
+{ // plain block that carries the display when there is no post beside it, not a Voron part
+  const foot = new THREE.Mesh(new THREE.BoxGeometry(20, 6, 36).translate(345, 3, 60), M.steel);
+  foot.castShadow = foot.receiveShadow = true;
+  group('lcdfoot').add(foot);
+}
+for (const side of ['sol', 'sağ']) {
+  const mesh = newMesh('enc', new THREE.BoxGeometry(), std('#fff', 0, 0.55));
+  const part = { key: `strip|${side}`, name: `Ön alt panel, ${side}`, role0: 'black', mesh, t0: 0, t1: 12 };
+  mesh.userData.parts = [part];
+  parts.push(part);
+  strips.push(part);
+}
+tube = newMesh('tube', new THREE.BufferGeometry(), M.white);
+applySize();
+showSize();
+repaint();
+new ResizeObserver(resize).observe($('#stage'));
+resize();
+view('genel');
+$('#load').remove();
