@@ -88,7 +88,7 @@ def material(src, p, c):
     if src == "legacy":
         if r == (129, 129, 129): return "primary"
         if c == (1.0, 1.0, 1.0) or re.search(r"80T Gear.*/SOLID", p): return "accent"
-        if "HFSB5" in p or "Corner Cube" in p: return "alu"
+        if "HFSB5" in p or "Corner Cube" in p: return "profile"
         if re.search(r"SKR|JR Mains|SW3dPS-fan", p): return "black"
         if "Bed Plate" in p: return "pei" if r[2] < 120 else "alu"
     if src == "ab":
@@ -292,6 +292,19 @@ for m, v, f, n, q, role in down:
         out[("base", "primary")].append((c, seq(c), "Kart ara parçası", {"only": "down"}, "primary"))
 v = box((-33, -15, 46), (333, -11, 414))
 out[("base", "black")].append((v, seq(v), "Taban plakası", {"x": W2 + [-33, 333], "z": W2 + [46, 414], "only": "down"}, "black"))
+
+# strips that close the 6 mm slots, one on each side of every 20 x 20 profile, just below its surface
+for g, to in (("base", "slot"), ("b40", "slot40")):
+    for v, _, _, q, _ in out[(g, "profile")]:
+        lo, hi = v.min(0), v.max(0); c, s = (lo + hi) / 2, hi - lo; a = int(s.argmax())
+        if s[a] < 30 or max(abs(np.delete(s, a) - 20)) > 0.6: continue  # corner cubes, seam covers
+        for i in range(3):
+            if i == a: continue
+            for d in (-1, 1):
+                b = np.full(3, 2.9); b[a] = s[a] / 2 - 0.5; b[i] = 0.9
+                m = c.copy(); m[i] += d * 8.9
+                t = box(m - b, m + b)
+                out[(to, "slot")].append((t, np.arange(len(t)).reshape(-1, 3), "", q, "slot"))
 
 P = {k: np.vstack([x[0] for x in L]) for k, L in out.items()}
 segs = [s for p in skirt["panels"] for s in p["seg"]]

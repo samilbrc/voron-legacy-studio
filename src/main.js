@@ -11,6 +11,7 @@ const LIMIT = { w: [150, 400], d: [150, 400], h: [150, 450] };
 const design = {
   ...STD, base: '2020', head: 'ab', ext: 'm4', lcd: 'right', pcb: 'back', skirt: true, closed: false,
   primary: '#1b1c1e', accent: '#c4161c',
+  profile: 'silver', slots: false, slot: '#c4161c', // slots: coloured strips in the profiles
   scope: {}, // part key -> role, only where it differs from the model's own
   own: {}, // part key -> colour of that part alone
 };
@@ -74,6 +75,8 @@ const M = {
   accent: std('#fff', 0, 0.5, { vertexColors: true }),
   black: std('#fff', 0, 0.55, { vertexColors: true }),
   alu: std('#d3d6da', 1, 0.33),
+  profile: std('#d3d6da', 1, 0.33),
+  slot: std('#fff', 0, 0.5),
   chrome: std('#e6e8ea', 1, 0.09),
   steel: std('#a4a7ab', 1, 0.3),
   screw: std('#26272a', 0.85, 0.38),
@@ -229,6 +232,8 @@ function applySize() {
   for (const k in CLEAR) groups[k].position.set(...(design.closed ? CLEAR[k] : [0, 0, 0]));
 
   groups.b40.visible = low > 0;
+  groups.slot.visible = design.slots;
+  groups.slot40.visible = design.slots && low > 0;
   groups.skirt.visible = skirtOn();
   $('#skirt').checked = skirtOn();
   $('#skirt').disabled = design.pcb === 'down';
@@ -383,6 +388,12 @@ function mark(id, hex) {
   el.querySelector('output').textContent = label;
 }
 function showPaint() {
+  const black = design.profile === 'black'; // anodised
+  M.profile.color.set(black ? '#1f2022' : '#d3d6da');
+  M.profile.metalness = black ? 0.6 : 1;
+  M.slot.color.set(design.slot);
+  mark('slot', design.slot);
+  if (!design.slots) $('#slot output').textContent = 'Kapalı';
   for (const r of ['primary', 'accent']) {
     mark(r, design[r]);
     const n = parts.filter((p) => shown(p) && roleOf(p) === r).length;
@@ -488,19 +499,20 @@ for (const k of ['w', 'd', 'h']) {
   }
 }
 $('#std').onclick = () => { Object.assign(design, STD); resized(); };
-for (const name of ['base', 'head', 'ext', 'lcd', 'pcb']) {
+for (const name of ['base', 'head', 'ext', 'lcd', 'pcb', 'profile']) {
   for (const r of $$(`[name=${name}]`)) {
     r.checked = r.value === design[name];
     r.onchange = () => { design[name] = r.value; resized(); showPaint(); };
   }
 }
-for (const k of ['skirt', 'closed']) {
+for (const k of ['skirt', 'closed', 'slots']) {
   $(`#${k}`).checked = design[k];
   $(`#${k}`).onchange = (e) => { design[k] = e.target.checked; resized(); showPaint(); };
 }
 
 const setters = { part: setOwn, ...Object.fromEntries(['primary', 'accent'].map((r) => [r, (hex) => { design[r] = hex; repaint(); }])) };
-for (const id of ['part', 'primary', 'accent']) {
+setters.slot = (hex) => { design.slot = hex; if (!design.slots) $('#slots').click(); repaint(); };
+for (const id of ['part', 'primary', 'accent', 'slot']) {
   for (const [name, hex] of COLORS) {
     const b = document.createElement('button');
     b.title = name; b.ariaLabel = name; b.dataset.c = hex; b.style.background = hex;

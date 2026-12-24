@@ -27,6 +27,7 @@ Güncel bir Chrome, Edge, Firefox ya da Safari yeterlidir. Seçimlerin yalnızca
 | **Ekran** | Sol, orta ya da sağ |
 | **Alt etek** | Voron Trident'in ızgaralı eteğini göster ya da gizle |
 | **Renk** | Ana rengi ve vurgu rengini seç. **Kapsamı seç** düğmesine basıp parçalara tıklayarak hangi parçanın hangi renge ait olduğunu belirle. Tek bir parçaya özel renk de verebilirsin. |
+| **Profiller** | Gümüş ya da siyah profil seç. Profil kanallarını renkli şeritle kapatıp şeridin rengini değiştirebilirsin. |
 
 ## Ölçüler nasıl hesaplanıyor?
 
@@ -55,6 +56,7 @@ Bu bir **ön izlemedir**, üretim çizimi değildir. Parça kesmeden ve basmadan
 - DownDraft yalnızca Bowden bağlantısıyla gösterilir, çünkü Voron'un CAD dosyasında direkt ekstrüder yoktur. Hotend olarak Revo Voron çizilir.
 - Bowden borusunun yolu temsilidir, boyunu buradan ölçme.
 - Kayışlar ve kablolar çizilmez. Fanlar ile lastik ayaklar basitleştirilmiştir.
+- Kanal şeritleri 6 mm'lik kanallara göre bu proje için çizildi, bütün 20 × 20 profillerin dört yüzünde de gösterilir. Gerçekte bağlantı parçalarının, vidaların ve kabloların geldiği yerlerde kesmen gerekir.
 
 ## Geliştirmek
 
